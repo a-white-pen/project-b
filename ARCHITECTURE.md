@@ -154,7 +154,10 @@ Cloud Tasks
 data_visualisation.* are live VIEWS over b.* / finances / nutrition — no snapshot tables,
 no refresh job. The public read endpoints query them directly; each view applies a
 15-minute publication lag, except the footer's Fitness feed (fitness_activity_visualisation),
-which is live.
+which is live. The Fitness view returns all sessions in the current calendar year,
+newest first, without a row cap. Each session's resolved local timezone determines its
+year; B's latest recorded location determines the current year (Asia/Singapore fallback).
+The Fitness API passes the full view through for the WordPress footer to scroll.
 
 Legacy (transitional): the /nutrition read route remains alongside its replacement
 /nutrition-new (same shape, same view) and will be retired once the dashboard moves over.
