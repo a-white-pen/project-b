@@ -106,13 +106,33 @@ _MINUTES_PER_DAY = 24 * 60
 # _row_to_wear_event / _row_to_tray index positionally. Every query in this module and in
 # correction.py (which imports these) must use them, so a column reorder can't silently break
 # the row mappers. correction.py also appends ", updated_at" for its optimistic version check.
+#
+# Display labels ("B2") are derived in SQL, never stored: set_label + position in set, where
+# position = tray_number - MIN(tray_number) for the same arch + set_label + 1. tray_number stays
+# the rolling count. Both column lists must be selected from the UNALIASED table (the label
+# subqueries reference it by name); that also works in INSERT/UPDATE ... RETURNING. LEAST()
+# covers a freshly inserted first-of-set row, which RETURNING's subquery snapshot can't see.
+def _wear_label_sql(arch: str) -> str:
+    return (
+        "(SELECT t.set_label || (t.tray_number - (SELECT MIN(s.tray_number) "
+        "FROM b.aligner_tray_changes s WHERE s.arch = t.arch AND s.set_label = t.set_label) + 1) "
+        f"FROM b.aligner_tray_changes t WHERE t.arch = '{arch}' "
+        f"AND t.tray_number = aligner_wear_events.{arch}_tray_number "
+        "ORDER BY t.started_at DESC LIMIT 1)"
+    )
+
+
 _WEAR_COLS = (
     "aligner_wear_event_id, removed_at, reinserted_at, "
-    "upper_tray_number, lower_tray_number, notes, meta"
+    "upper_tray_number, lower_tray_number, notes, meta, "
+    f"{_wear_label_sql('upper')}, {_wear_label_sql('lower')}"
 )
 _TRAY_COLS = (
     "aligner_tray_change_id, arch, tray_number, planned_days, "
-    "started_at, ended_at, notes, meta"
+    "started_at, ended_at, notes, meta, "
+    "set_label || (tray_number - LEAST(tray_number, (SELECT MIN(s.tray_number) "
+    "FROM b.aligner_tray_changes s WHERE s.arch = aligner_tray_changes.arch "
+    "AND s.set_label = aligner_tray_changes.set_label)) + 1)"
 )
 
 
@@ -569,6 +589,8 @@ def _row_to_wear_event(row) -> dict:
         "lower_tray_number": row[4],
         "notes": row[5],
         "meta": row[6] or {},
+        "upper_tray_label": row[7],
+        "lower_tray_label": row[8],
     }
 
 
@@ -591,6 +613,7 @@ def _row_to_tray(row) -> dict:
         "ended_at": row[5],
         "notes": row[6],
         "meta": row[7] or {},
+        "label": row[8],
     }
 
 
@@ -627,8 +650,8 @@ def _restitch_arch_chain(cur, arch: str) -> int:
 #
 #   🍽️ ALIGNERS OUT · 8:58 PM
 #
-#   upper tray 7 · day 5 / 14
-#   lower tray 7 · day 5 / 14
+#   upper tray B2 · day 5 / 14
+#   lower tray B2 · day 5 / 14
 #
 #   aim to re-insert by 10:58 PM        ← OUT only (removed_at + _OFF_BUDGET)
 #   off for 16m                          ← IN only (just-closed event duration)
@@ -742,9 +765,9 @@ def _format_status(
     # Trays: compact one-line "upper tray N · lower tray N" using _tray_line (the integer-
     # only variant). Status is intentionally lean — no day-count or 24h math (use OUT/IN tap
     # if B wants those numbers).
-    upper_num = trays["upper"]["tray_number"] if trays.get("upper") else None
-    lower_num = trays["lower"]["tray_number"] if trays.get("lower") else None
-    return f"{header}\n\n{escape(_tray_line(upper_num, lower_num))}"
+    upper_name = _tray_name(trays["upper"]) if trays.get("upper") else None
+    lower_name = _tray_name(trays["lower"]) if trays.get("lower") else None
+    return f"{header}\n\n{escape(_tray_line(upper_name, lower_name))}"
 
 
 # Renders the per-arch "upper tray N · day D / planned" lines used by the OUT and IN replies.
@@ -759,7 +782,7 @@ def _format_tray_lines(trays: dict, anchor_utc: datetime, tz) -> str:
         day = _day_of_tray(tray["started_at"], anchor_utc, tz)
         planned = tray.get("planned_days")
         day_label = f"<b>{day} / {planned}</b>" if planned else f"<b>{day}</b>"
-        rendered.append(f"{escape(arch)} tray <b>{tray['tray_number']}</b> · day {day_label}")
+        rendered.append(f"{escape(arch)} tray <b>{escape(_tray_name(tray))}</b> · day {day_label}")
     if not rendered:
         return "no tray logged yet"
     return "\n".join(rendered)
@@ -777,12 +800,12 @@ def _format_tray_change(arch: str, new_row: dict, prior: dict | None) -> str:
         return "\n".join([
             f"{_EMOJI} <b>NEW {arch_label.upper()} TRAY</b> · <b>{escape(started_str)}</b>",
             "",
-            f"{arch_label} tray <b>{prior['tray_number']}</b> → "
-            f"<b>{new_row['tray_number']}</b>{planned_suffix}",
+            f"{arch_label} tray <b>{escape(_tray_name(prior))}</b> → "
+            f"<b>{escape(_tray_name(new_row))}</b>{planned_suffix}",
             f"previous tray worn <b>{worn_days} day{'s' if worn_days != 1 else ''}</b>",
         ])
     return "\n".join([
-        f"{_EMOJI} <b>{arch_label.upper()} TRAY {new_row['tray_number']}</b>"
+        f"{_EMOJI} <b>{arch_label.upper()} TRAY {escape(_tray_name(new_row))}</b>"
         f" · <b>{escape(started_str)}</b>",
         "",
         f"started{planned_suffix}",
@@ -805,7 +828,8 @@ def format_wear_event(verb: str, event: dict) -> str:
         time_line = f"out {escape(removed_str)} → {escape(reinserted_str)} · {escape(dur)}"
     body = "\n".join([
         time_line,
-        escape(_tray_line(event["upper_tray_number"], event["lower_tray_number"])),
+        escape(_tray_line(event.get("upper_tray_label") or event["upper_tray_number"],
+                          event.get("lower_tray_label") or event["lower_tray_number"])),
     ])
     return f"{_EMOJI} <b>aligner wear {escape(verb)}</b>\n<blockquote>{body}</blockquote>"
 
@@ -816,20 +840,27 @@ def format_wear_event(verb: str, event: dict) -> str:
 def format_tray(verb: str, tray: dict) -> str:
     arch_label = escape(tray["arch"])
     if verb == "removed":
-        return f"{_EMOJI} <b>{arch_label} tray {tray['tray_number']} {escape(verb)}</b>"
+        return f"{_EMOJI} <b>{arch_label} tray {escape(_tray_name(tray))} {escape(verb)}</b>"
     tz = get_timezone(tray["started_at"])
     started_str = _format_datetime(tray["started_at"].astimezone(tz))
     planned = tray.get("planned_days")
     plan_line = f"plan: <b>{planned} days</b>" if planned else "plan: not set"
     body = f"started {escape(started_str)}\n{plan_line}"
     return (
-        f"{_EMOJI} <b>{arch_label} tray {tray['tray_number']} {escape(verb)}</b>"
+        f"{_EMOJI} <b>{arch_label} tray {escape(_tray_name(tray))} {escape(verb)}</b>"
         f"\n<blockquote>{body}</blockquote>"
     )
 
 
-# "upper tray 5 · lower tray 3"; "—" for an arch with no tray logged; both missing → a hint.
-def _tray_line(upper: int | None, lower: int | None) -> str:
+# Display name for a tray row: its derived set label ("B2"), or the rolling number if the
+# label is missing (e.g. a row from before set_label existed).
+def _tray_name(tray: dict) -> str:
+    return tray.get("label") or str(tray["tray_number"])
+
+
+# "upper tray B2 · lower tray B2"; "—" for an arch with no tray logged; both missing → a hint.
+# Accepts labels or rolling numbers.
+def _tray_line(upper: str | int | None, lower: str | int | None) -> str:
     if upper is None and lower is None:
         return "no tray logged yet"
     upper_str = f"upper tray {upper}" if upper is not None else "upper tray —"
