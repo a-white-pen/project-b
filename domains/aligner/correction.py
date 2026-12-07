@@ -433,9 +433,13 @@ interchangeable references to the same thing.
 Current event:
   removed_at (out)     : {removed_at}
   reinserted_at (in)   : {reinserted_at}
-  upper tray at removal: {upper_tray_number}
-  lower tray at removal: {lower_tray_number}
+  upper tray at removal: {upper_tray_number} (shown to B as {upper_tray_label})
+  lower tray at removal: {lower_tray_number} (shown to B as {lower_tray_label})
 Current local time: {local_time}
+
+Tray naming: trays are stored as a ROLLING number but B sees them as set letter + position
+in set (e.g. "B2"). Set starts per arch (rolling number of each set's first tray):
+{set_starts}
 
 B's correction: {text}
 
@@ -461,6 +465,9 @@ Rules:
   reinserted_at. "took them out at 12:30" -> removed_at.
 - upper_tray_number / lower_tray_number = the tray B says she SWITCHED TO at this transition
   ("upper/top tray 6" -> upper_tray_number; "lower/bottom tray 4" -> lower_tray_number).
+  If B names a tray by set label ("B3", "tray B3"), convert it to the rolling number:
+  rolling = that arch's set start + position - 1 (with set B starting at 15, "B3" -> 17).
+  Return null for a set letter not listed above (new sets are not started from Telegram).
   Use null when she doesn't mention a tray. There is NO "clear" — a tray snapshot can't be
   unset (it's derived from the tray timeline); to remove a tray, delete it from its own reply.
 - Return valid JSON only. No explanation, no markdown, no code blocks.\
@@ -472,7 +479,7 @@ B is correcting one logged Invisalign aligner tray change. Throughout B's messag
 
 Current tray entry:
   arch        : {arch}
-  tray_number : {tray_number}
+  tray_number : {tray_number} (rolling; shown to B as {tray_label})
   started_at  : {started_at}
   planned_days: {planned_days}
 Current local time: {local_time}
@@ -492,6 +499,10 @@ Rules:
   NEGATIONS DO NOT DELETE.
 - action "update": any field correction (the default).
 - "tray 7" / "it's actually tray 7" -> tray_number.
+- B may name trays by set label + position ("B3"). Convert to the rolling number:
+  rolling = set start + position - 1, using this arch's set starts:
+{set_starts}
+  Return null for a set letter not listed (new sets are not started from Telegram).
 - "started yesterday 2pm" / "began 2 Jun" -> started_at, interpreted in B's local timezone.
 - "for 14 days" / "14-day tray" / "two weeks" -> planned_days (integer).
 - "remove planned days" / "no planned duration" / "unset the schedule" -> planned_days "clear"
@@ -515,6 +526,9 @@ def _extract_wear_correction(event: dict, text: str) -> dict:
                            if event["reinserted_at"] else "null (still out)"),
             upper_tray_number=event["upper_tray_number"],
             lower_tray_number=event["lower_tray_number"],
+            upper_tray_label=event.get("upper_tray_label") or event["upper_tray_number"],
+            lower_tray_label=event.get("lower_tray_label") or event["lower_tray_number"],
+            set_starts=_set_starts_text(("upper", "lower")),
             local_time=_local_time_str(event["removed_at"]),
             text=text,
         ),
@@ -533,6 +547,8 @@ def _extract_tray_correction(tray: dict, text: str) -> dict:
         _TRAY_CORRECTION_PROMPT.format(
             arch=tray["arch"],
             tray_number=tray["tray_number"],
+            tray_label=tray.get("label") or tray["tray_number"],
+            set_starts=_set_starts_text((tray["arch"],)),
             started_at=tray["started_at"].astimezone(tz).isoformat(),
             planned_days=tray["planned_days"],
             local_time=_local_time_str(tray["started_at"]),
@@ -543,10 +559,32 @@ def _extract_tray_correction(tray: dict, text: str) -> dict:
     return _parse_json(raw)
 
 
+# Prompt context listing where each set starts on the rolling count, per arch, e.g.
+#   upper: A=1, B=15
+# so the LLM can turn "B3" into rolling 17. Sets themselves are created by manual DB update.
+def _set_starts_text(arches: tuple[str, ...]) -> str:
+    conn = get_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT arch, set_label, MIN(tray_number) FROM b.aligner_tray_changes "
+                    "WHERE arch = ANY(%s) GROUP BY arch, set_label ORDER BY arch DESC, 3",
+                    (list(arches),),
+                )
+                rows = cur.fetchall()
+    finally:
+        conn.close()
+    by_arch: dict[str, list[str]] = {}
+    for arch, label, start in rows:
+        by_arch.setdefault(arch, []).append(f"{label}={start}")
+    return "\n".join(f"  {arch}: {', '.join(v)}" for arch, v in by_arch.items()) or "  (none)"
+
+
 # ── DB access (self-contained, like weight/correction.py) ────────────────────────────────
 # _WEAR_COLS / _TRAY_COLS are imported from service.py (single source of truth for the column
 # order that _row_to_wear_event / _row_to_tray index positionally). Our reads append
-# ", updated_at" as an 8th/9th column for the optimistic version check.
+# ", updated_at" as the LAST column (read via row[-1]) for the optimistic version check.
 
 
 # Reads one b.aligner_wear_events row by id, including updated_at (for the optimistic version
@@ -565,7 +603,7 @@ def _fetch_wear_event(event_id: int) -> dict | None:
                 if row is None:
                     return None
                 event = _row_to_wear_event(row)
-                event["updated_at"] = row[7]
+                event["updated_at"] = row[-1]
                 return event
     finally:
         conn.close()
@@ -614,7 +652,7 @@ def _apply_wear_correction(
                     return None, []
                 pre = _row_to_wear_event(pre_row)
                 # (0) optimistic concurrency
-                if pre_row[7] != expected_updated_at:
+                if pre_row[-1] != expected_updated_at:
                     raise _ConcurrentModification()
 
                 # (1) reopen guard — another event already open.
@@ -797,13 +835,20 @@ def _reconcile_spawned_tray(
         "WHERE arch = %s AND ended_at IS NULL",
         (switch_time, arch),
     )
+    # set_label inherits the set letter of the tray this one follows on the same arch (first
+    # tray ever defaults to 'A'). Starting a new set (B -> C) is a manual DB update, not Telegram.
     cur.execute(
-        f"""INSERT INTO b.aligner_tray_changes (arch, tray_number, started_at, meta)
-            VALUES (%s, %s, %s, %s) RETURNING {_TRAY_COLS}""",
+        f"""INSERT INTO b.aligner_tray_changes (arch, tray_number, started_at, meta, set_label)
+            VALUES (%s, %s, %s, %s, COALESCE(
+                (SELECT p.set_label FROM b.aligner_tray_changes p
+                  WHERE p.arch = %s AND p.started_at < %s
+                  ORDER BY p.started_at DESC LIMIT 1), 'A'))
+            RETURNING {_TRAY_COLS}""",
         (arch, declared_num, switch_time, psycopg2.extras.Json({
             "start": {"source": "system", "self_reported": False,
                       "reason": "spawned_from_wear_correction",
-                      "telegram_update_id": update_id, "wear_event_id": event_id}})),
+                      "telegram_update_id": update_id, "wear_event_id": event_id}}),
+         arch, switch_time),
     )
     new_tray = _row_to_tray(cur.fetchone())
     n = _restitch_arch_chain(cur, arch)
@@ -900,7 +945,7 @@ def _fetch_tray(tray_id: int) -> dict | None:
                 if row is None:
                     return None
                 tray = _row_to_tray(row)
-                tray["updated_at"] = row[8]
+                tray["updated_at"] = row[-1]
                 return tray
     finally:
         conn.close()

@@ -31,6 +31,7 @@ One row per Invisalign tray activation per arch. Current tray for an arch is its
 | `meta` | `jsonb` | no | '{}'::jsonb | Provenance + lifecycle: corrections[]; spawned rows carry start.wear_event_id (source event, for reconcile/cascade) + start.reason=spawned_from_wear_correction; started_at_pinned=true once B directly corrects the start (suppresses auto-retime). |
 | `created_at` | `timestamp with time zone` | no | now() | Row insertion timestamp. |
 | `updated_at` | `timestamp with time zone` | yes |  | Last mutation timestamp; NULL for rows never changed after insert. |
+| `set_label` | `text` | no |  | Aligner set letter as printed on the pack: A, B, C ... Position within the set is derived, not stored: tray_number - MIN(tray_number) for the same arch + set_label + 1 (e.g. tray 16, set B starting at 15 -> B2). tray_number stays the rolling count used for ordering and duplicate checks. |
 
 ### Table: `b.aligner_wear_events`
 One row per out-of-mouth event for B's Invisalign aligners (one removal/reinsertion cycle). Open row (reinserted_at NULL) means currently out; out-time per day = sum of events, worn = 24h minus out.
@@ -206,7 +207,7 @@ Weight widget feed (body). One row per local day, the first weigh-in of that day
 | `minutes_after_wake` | `integer` | yes |  |  |
 
 ### View: `data_visualisation.fitness_activity_visualisation`
-Site footer Fitness card feed. The newest five sessions across cardio, strength and other exercises, newest first, started within the last 6 months. Live: a session shows as soon as it is recorded (no 15-minute delay, unlike the other public views). name prefers meta.presentation.title (the Strava title kept from the Strava export) over the recorded name; sport_type is the Strava-vocabulary type; timezone is where the session was recorded; url opens the session on Garmin Connect when its Garmin id is known, else on Strava; media_url is the first photo's display copy (from the Strava export, or copied from Garmin); profile_url is the Garmin Connect profile of the newest synced activity.
+Site footer Fitness card feed. All sessions across cardio, strength and other exercises in the current calendar year, newest first, with no record cap. Activity year uses the session timezone, falling back to the recorded location as of the session, then latest location, then Asia/Singapore. Current year uses latest location, then Asia/Singapore. Live: a session shows as soon as it is recorded (no 15-minute delay, unlike the other public views). name prefers meta.presentation.title (the Strava title kept from the Strava export) over the recorded name; sport_type is the Strava-vocabulary type; timezone is where the session was recorded; url opens the session on Garmin Connect when its Garmin id is known, else on Strava; media_url is the first photo's display copy (from the Strava export, or copied from Garmin); profile_url is the Garmin Connect profile of the newest synced activity.
 
 | Column | Type | Nullable | Default | Notes |
 |--------|------|----------|---------|-------|
