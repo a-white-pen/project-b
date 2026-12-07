@@ -90,7 +90,7 @@ _SQL_ALIGNER_DAYS = """
 
 _SQL_ALIGNER_TRAYS = """
     SELECT arch, tray_number, planned_days, started_on,
-           is_current, days_worn, avg_worn_minutes
+           is_current, days_worn, avg_worn_minutes, tray_label
     FROM data_visualisation.body_aligner_tray_visualisation
     ORDER BY arch, tray_number
 """
@@ -558,8 +558,9 @@ def _shape_aligner_days(raw_rows: list[tuple], cols: list[str]) -> list[dict]:
     return data
 
 
-# One row per tray per arch, oldest first. avg_worn_minutes is null until the tray
-# has one complete tracked day.
+# One row per tray per arch, oldest first. tray_label is the set label shown to
+# readers (e.g. "B2"). avg_worn_minutes is null until the tray has one complete
+# tracked day.
 def _shape_aligner_trays(raw_rows: list[tuple], cols: list[str]) -> list[dict]:
     data = []
     for raw in raw_rows:
@@ -567,6 +568,7 @@ def _shape_aligner_trays(raw_rows: list[tuple], cols: list[str]) -> list[dict]:
         data.append({
             "arch": row["arch"],
             "tray_number": row["tray_number"],
+            "tray_label": row["tray_label"],
             "planned_days": row["planned_days"],
             "started_on": _iso_date(row["started_on"]),
             "is_current": row["is_current"],
@@ -706,8 +708,9 @@ def _shape_resources_window(raw_rows: list[tuple], cols: list[str]) -> dict:
     }
 
 
-# The newest five sessions for the site footer's Fitness card, newest first, and B's
+# All current-calendar-year sessions from the fitness view, newest first, and B's
 # Garmin Connect profile for the card's heading link (null until the sync has seen one).
+# The view owns the local-year filter; the API passes every returned session through.
 # distance_m is null for a session without distance; moving_seconds falls back to the
 # elapsed time; timezone is where the session was recorded; url opens it on Garmin
 # Connect (Strava for a Strava-era row not yet linked); media_url is the first photo's
